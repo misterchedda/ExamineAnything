@@ -8,6 +8,7 @@
 #include <RED4ext/Scripting/Natives/Generated/game/Object.hpp>
 #include <RED4ext/Scripting/IScriptable.hpp>
 
+#include <RED4ext/RTTISystem.hpp>
 #include <Windows.h>
 
 #include <algorithm>
@@ -28,12 +29,56 @@ using LootChoice = RED4ext::game::interactions::LootChoiceActionWrapper;
 using Choice = RED4ext::game::interactions::Choice;
 using BuildLootChoice = Choice* (*)(LootChoice*, Choice*);
 using SerializableHandle = RED4ext::Handle<RED4ext::ISerializable>;
-using BuildPublisherChoiceEvent = SerializableHandle* (*)(SerializableHandle*, Choice*, uint32_t*);
-using PublishInteractionEvent = void (*)(void*, SerializableHandle*, void*, void*, void*);
+
+// Publish moves this shared pointer into its request. Keep a second reference
+// until processing so a dropped request cannot leave a reusable pointer key.
+struct PublisherEvent : RED4ext::SharedPtrBase<void>
+{
+    PublisherEvent() = default;
+    PublisherEvent(const PublisherEvent& other) { CopyConstructFrom(other); }
+    PublisherEvent& operator=(PublisherEvent other)
+    {
+        Swap(other);
+        return *this;
+    }
+    ~PublisherEvent()
+    {
+        if (DecRef())
+        {
+            auto* type = EventType();
+            type->Destruct(instance);
+            type->GetAllocator()->Free(instance);
+        }
+    }
+
+    static RED4ext::CClass* EventType()
+    {
+        return RED4ext::CRTTISystem::Get()->GetClass("gameinteractionsPublisherChoiceEvent");
+    }
+
+    bool Build(Choice& choice, uint32_t index)
+    {
+        auto* type = EventType();
+        auto* choiceType = RED4ext::CRTTISystem::Get()->GetClass(Choice::NAME);
+        static_assert(sizeof(Choice) == 0xA0);
+        if (!type || type->GetSize() != 0xB0 || !choiceType || choiceType->GetSize() != sizeof(Choice))
+            return false;
+
+        instance = type->CreateInstance(true);
+        if (!instance)
+            return false;
+        refCount = RED4ext::Memory::New<RED4ext::RefCnt>();
+        auto* data = static_cast<std::byte*>(instance);
+        choiceType->Assign(data + 0x08, &choice);
+        std::memcpy(data + 0xA8, &index, sizeof(index));
+        return true;
+    }
+};
+static_assert(sizeof(PublisherEvent) == 0x10);
+using PublishInteractionEvent = void (*)(void*, PublisherEvent*, void*, void*, void*);
 
 struct PublisherBridge
 {
-    BuildPublisherChoiceEvent buildEvent{};
     PublishInteractionEvent publish{};
 };
 
@@ -70,7 +115,9 @@ uint64_t GetEntityID(void* aObject)
 
 // CHotSpot/CActivator use AtomicSharedStorage, not ISerializable handles.
 // Release through the game's verified shared-storage destructor.
-using ReleaseInteractionReference = void (*)(void*);
+using FreeInteraction = void (*)(void*);
+FreeInteraction g_freeInteraction{};
+using ReleaseInteractionReference = bool (*)(void*);
 ReleaseInteractionReference g_releaseInteractionReference{};
 struct NativeInteractionReference
 {
@@ -87,7 +134,13 @@ struct NativeInteractionReference
     NativeInteractionReference(const NativeInteractionReference&) = delete;
     ~NativeInteractionReference()
     {
-        if (refCount) g_releaseInteractionReference(this);
+        if (refCount && g_releaseInteractionReference(this) && instance)
+        {
+            // Same last-owner cleanup as Publish in 2.51.
+            auto** vtable = *reinterpret_cast<void***>(instance);
+            reinterpret_cast<void (*)(void*, uint32_t)>(vtable[1])(instance, 0);
+            g_freeInteraction(instance);
+        }
     }
 };
 static_assert(sizeof(NativeInteractionReference) == 0x10);
@@ -95,7 +148,7 @@ struct PendingContext
 {
     std::shared_ptr<NativeInteractionReference> hotspot;
     std::shared_ptr<NativeInteractionReference> activator;
-    SerializableHandle event; // Keep the key unique if an engine queue is discarded.
+    PublisherEvent event; // Keep the key unique if an engine queue is discarded.
 };
 using ProcessPublishRequest = void (*)(void*, void*);
 ProcessPublishRequest g_processPublishOriginal{};
@@ -202,7 +255,7 @@ bool FindPublishContext(void* aOwner, PublishContext& aResult)
     return false;
 }
 
-void PublishInteractionHook(void* aPublisher, SerializableHandle* aEvent,
+void PublishInteractionHook(void* aPublisher, PublisherEvent* aEvent,
                             void* aHotspot, void* aLayer, void* aActivator)
 {
     CapturePublishContext(aPublisher, aHotspot, aLayer, aActivator);
@@ -233,17 +286,14 @@ PublisherBridge ResolvePublisherBridge()
 {
     if (!Addresses::LootHooksVerified) return {};
     static PublisherBridge resolved = []() -> PublisherBridge {
-        const auto buildAddress = RED4ext::UniversalRelocBase::Resolve(Addresses::BuildPublisherChoiceEvent);
         const auto publishAddress = RED4ext::UniversalRelocBase::Resolve(Addresses::PublishInteractionEvent);
-        if (!SignatureMatches(buildAddress, Addresses::BuildPublisherChoiceEventSignature) ||
-            !SignatureMatches(publishAddress, Addresses::PublishInteractionEventSignature))
+        if (!SignatureMatches(publishAddress, Addresses::PublishInteractionEventSignature))
         {
             Logging::Error("Interaction publisher disabled: signature mismatch.");
             return {};
         }
 
         return {
-            reinterpret_cast<BuildPublisherChoiceEvent>(buildAddress),
             reinterpret_cast<PublishInteractionEvent>(publishAddress),
         };
     }();
@@ -263,19 +313,22 @@ bool Attach()
     }
 
     const auto bridge = ResolvePublisherBridge();
-    if (!bridge.buildEvent || !bridge.publish)
+    if (!bridge.publish)
     {
         return false;
     }
 
     const auto processAddress = RED4ext::UniversalRelocBase::Resolve(Addresses::ProcessPublishRequest);
+    const auto freeAddress = RED4ext::UniversalRelocBase::Resolve(Addresses::FreeInteraction);
     const auto releaseAddress = RED4ext::UniversalRelocBase::Resolve(Addresses::ReleaseInteractionReference);
     if (!SignatureMatches(processAddress, Addresses::ProcessPublishRequestSignature) ||
+        !SignatureMatches(freeAddress, Addresses::FreeInteractionSignature) ||
         !SignatureMatches(releaseAddress, Addresses::ReleaseInteractionReferenceSignature))
     {
         Logging::Error("Loot publication lifetime bridge disabled: signature mismatch.");
         return false;
     }
+    g_freeInteraction = reinterpret_cast<FreeInteraction>(freeAddress);
     g_releaseInteractionReference = reinterpret_cast<ReleaseInteractionReference>(releaseAddress);
     g_processPublishAddress = reinterpret_cast<void*>(processAddress);
     if (!sdk->hooking->Attach(handle, g_processPublishAddress,
@@ -301,7 +354,7 @@ bool Attach()
         return false;
     }
 
-    Logging::Info("Vanilla loot publisher context hook attached (2.5).");
+    Logging::Info("Vanilla loot publisher context hook attached (2.51).");
     return true;
 }
 
@@ -391,7 +444,7 @@ bool PublishLootChoiceEvent(
 {
     auto* event = aEvent.GetPtr();
     const auto bridge = ResolvePublisherBridge();
-    if (!event || !bridge.buildEvent || !bridge.publish || !g_processPublishOriginal ||
+    if (!event || !bridge.publish || !g_processPublishOriginal ||
         !g_releaseInteractionReference || aChoiceIndex < 0)
     {
         return false;
@@ -411,10 +464,8 @@ bool PublishLootChoiceEvent(
     }
     auto& retained = prepared.retained;
 
-    SerializableHandle publisherEvent;
-    auto choiceIndex = static_cast<uint32_t>(aChoiceIndex);
-    bridge.buildEvent(&publisherEvent, &event->choice, &choiceIndex);
-    if (!publisherEvent)
+    PublisherEvent publisherEvent;
+    if (!publisherEvent.Build(event->choice, static_cast<uint32_t>(aChoiceIndex)))
     {
         Logging::Info("The vanilla PublisherChoiceEvent could not be constructed.");
         return false;
@@ -423,14 +474,14 @@ bool PublishLootChoiceEvent(
     retained.event = publisherEvent;
     {
         std::scoped_lock lock(g_pendingMutex);
-        g_pendingContexts.emplace(publisherEvent.GetPtr(), retained);
+        g_pendingContexts.emplace(publisherEvent.instance, retained);
     }
     g_isReplayingChoice = true;
     bridge.publish(prepared.publisher, &publisherEvent, retained.hotspot->instance,
                    prepared.layer.GetPtr(), retained.activator->instance);
     g_isReplayingChoice = false;
     Logging::Diagnostic("Vanilla loot success notification queued: owner=0x%llX choice=%u.",
-                  static_cast<unsigned long long>(prepared.ownerID), choiceIndex);
+                  static_cast<unsigned long long>(prepared.ownerID), static_cast<uint32_t>(aChoiceIndex));
     return true;
 }
 }

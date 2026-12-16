@@ -131,26 +131,26 @@ public class ExamineInteractionSettings extends ScriptableSystem {
   }
 
   @if(ModuleExists("ModSettingsModule"))
-  private func OnAttach() -> Void {
+  public func OnAttach() -> Void {
     ModSettings.RegisterListenerToClass(this);
     ModSettings.RegisterListenerToModifications(this);
     SetDiagnosticLogging(this.diagnosticLogging);
   }
 
   @if(!ModuleExists("ModSettingsModule"))
-  private func OnAttach() -> Void {
+  public func OnAttach() -> Void {
     SetDiagnosticLogging(this.diagnosticLogging);
   }
 
   @if(ModuleExists("ModSettingsModule"))
-  private func OnDetach() -> Void {
+  public func OnDetach() -> Void {
     SetDiagnosticLogging(false);
     ModSettings.UnregisterListenerToClass(this);
     ModSettings.UnregisterListenerToModifications(this);
   }
 
   @if(!ModuleExists("ModSettingsModule"))
-  private func OnDetach() -> Void {
+  public func OnDetach() -> Void {
     SetDiagnosticLogging(false);
   }
 

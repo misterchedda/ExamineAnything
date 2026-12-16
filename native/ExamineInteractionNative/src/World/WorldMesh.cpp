@@ -40,10 +40,10 @@ namespace ExamineInteractionNative::World
 namespace Detail
 {
 using WorldNodeInstanceAttach_t = void (*)(RED4ext::worldINodeInstance*, void*);
-WorldNodeInstanceAttach_t g_worldNodeInstanceAttachOriginal{};
-WorldNodeInstanceAttach_t g_worldNodeInstanceDetachOriginal{};
-void* g_worldNodeInstanceAttachAddress{};
-void* g_worldNodeInstanceDetachAddress{};
+constexpr auto CallbackCount = Addresses::WorldNodeCallbacks.size();
+std::array<WorldNodeInstanceAttach_t, CallbackCount> g_originalCallbacks{};
+std::array<void*, CallbackCount> g_callbackAddresses{};
+
 std::shared_mutex g_worldMeshNodesLock;
 // Attach/detach hooks define the lifetime of these instances. Keeping only raw pointers avoids promoting every streamed node's weak handle on every aim query (tens of thousands of ref-count operations per poll).
 std::unordered_map<RED4ext::worldINodeInstance*, WorldMeshNodeCache> g_worldMeshNodes;
@@ -83,7 +83,7 @@ void LogMeshDiagnostic(const char* aStage, const WorldMeshSelection& aSelection)
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
-    Logging::Diagnostic("2.5 mesh %s: type=%s kind=%u node=%p cookedIndex=%u stride=%u bytes=%u instance=%d/%d path=%llu appearance=%llu bounds=%u.",
+    Logging::Diagnostic("2.51 mesh %s: type=%s kind=%u node=%p cookedIndex=%u stride=%u bytes=%u instance=%d/%d path=%llu appearance=%llu bounds=%u.",
                   aStage, definition ? definition->GetType()->GetName().ToString() : "unknown",
                   static_cast<uint32_t>(aSelection.kind), aSelection.node, cookedIndex, stride, bytes,
                   aSelection.index, aSelection.count, aSelection.path.hash, aSelection.appearance.hash,
@@ -462,7 +462,7 @@ void TrackWorldMeshNode(RED4ext::worldINodeInstance* aNodeInstance)
     {
         static std::atomic<uint64_t> nextLog[5]{};
         if (DiagnosticDue(nextLog[static_cast<uint8_t>(kind)], 10000))
-            Logging::Diagnostic("2.5 mesh tracked: type=%s kind=%u path=%llu bounds=%u root=%u broad=%u.",
+            Logging::Diagnostic("2.51 mesh tracked: type=%s kind=%u path=%llu bounds=%u root=%u broad=%u.",
                 cache.definition->GetType()->GetName().ToString(), static_cast<uint32_t>(kind),
                 cache.path.hash, cache.localBounds.IsValid() ? 1u : 0u,
                 cache.rootDataValid ? 1u : 0u, cache.broadBoundsCount);
@@ -500,20 +500,27 @@ void UntrackWorldMeshNode(RED4ext::worldINodeInstance* aNodeInstance)
     ClearWorldMeshSelection(aNodeInstance);
 }
 
-void WorldNodeInstanceAttachHook(RED4ext::worldINodeInstance* aNodeInstance, void* aContext)
+template<size_t I>
+void WorldNodeHook(RED4ext::worldINodeInstance* aNode, void* aContext)
 {
-    if (g_worldNodeInstanceAttachOriginal)
-    {
-        g_worldNodeInstanceAttachOriginal(aNodeInstance, aContext);
-        TrackWorldMeshNode(aNodeInstance);
-    }
+    if constexpr (I % 2 == 1)
+        UntrackWorldMeshNode(aNode);
+    g_originalCallbacks[I](aNode, aContext);
+    if constexpr (I % 2 == 0)
+        TrackWorldMeshNode(aNode);
 }
 
-void WorldNodeInstanceDetachHook(RED4ext::worldINodeInstance* aNodeInstance, void* aContext)
+void RemoveCallbacks()
 {
-    UntrackWorldMeshNode(aNodeInstance);
-    if (g_worldNodeInstanceDetachOriginal)
-        g_worldNodeInstanceDetachOriginal(aNodeInstance, aContext);
+    const auto* sdk = Logging::g_sdk;
+    const auto handle = Logging::g_pluginHandle;
+    for (size_t i = CallbackCount; i-- > 0;)
+    {
+        if (g_originalCallbacks[i] && sdk && sdk->hooking && handle)
+            sdk->hooking->Detach(handle, g_callbackAddresses[i]);
+    }
+    g_originalCallbacks.fill(nullptr);
+    g_callbackAddresses.fill(nullptr);
 }
 
 bool AttachWorldNodeHooks()
@@ -521,65 +528,33 @@ bool AttachWorldNodeHooks()
     const auto* sdk = Logging::g_sdk;
     const auto handle = Logging::g_pluginHandle;
     if (!sdk || !sdk->hooking || !handle)
-    {
         return false;
-    }
 
-    static RED4ext::UniversalRelocFunc<WorldNodeInstanceAttach_t> attachReloc(
-        Addresses::WorldNodeInstanceAttach);
-    static RED4ext::UniversalRelocFunc<WorldNodeInstanceAttach_t> detachReloc(
-        Addresses::WorldNodeInstanceDetach);
-    g_worldNodeInstanceAttachAddress = reinterpret_cast<void*>(static_cast<WorldNodeInstanceAttach_t>(attachReloc));
-    g_worldNodeInstanceDetachAddress = reinterpret_cast<void*>(static_cast<WorldNodeInstanceAttach_t>(detachReloc));
-
-    if (!g_worldNodeInstanceAttachAddress || !g_worldNodeInstanceDetachAddress)
+    constexpr WorldNodeInstanceAttach_t hooks[] = {
+        WorldNodeHook<0>, WorldNodeHook<1>, WorldNodeHook<2>, WorldNodeHook<3>,
+        WorldNodeHook<4>, WorldNodeHook<5>, WorldNodeHook<6>, WorldNodeHook<7>,
+    };
+    static_assert(std::size(hooks) == CallbackCount);
+    for (size_t i = 0; i < CallbackCount; ++i)
     {
-        Logging::Error("World mesh bounds registry unavailable: attach/detach addresses were not resolved.");
-        return false;
+        auto* address = reinterpret_cast<void*>(
+            RED4ext::UniversalRelocBase::Resolve(Addresses::WorldNodeCallbacks[i]));
+        g_callbackAddresses[i] = address;
+        if (!address || !sdk->hooking->Attach(handle, address, reinterpret_cast<void*>(hooks[i]),
+                                               reinterpret_cast<void**>(&g_originalCallbacks[i])))
+        {
+            Logging::Error("Failed to hook world node callback %u.", Addresses::WorldNodeCallbacks[i]);
+            RemoveCallbacks();
+            return false;
+        }
     }
-
-    if (!sdk->hooking->Attach(handle, g_worldNodeInstanceAttachAddress,
-                              reinterpret_cast<void*>(&WorldNodeInstanceAttachHook),
-                              reinterpret_cast<void**>(&g_worldNodeInstanceAttachOriginal)))
-    {
-        Logging::Error("World mesh bounds registry unavailable: node attach hook failed.");
-        return false;
-    }
-
-    if (!sdk->hooking->Attach(handle, g_worldNodeInstanceDetachAddress,
-                              reinterpret_cast<void*>(&WorldNodeInstanceDetachHook),
-                              reinterpret_cast<void**>(&g_worldNodeInstanceDetachOriginal)))
-    {
-        sdk->hooking->Detach(handle, g_worldNodeInstanceAttachAddress);
-        g_worldNodeInstanceAttachOriginal = nullptr;
-        Logging::Error("World mesh bounds registry unavailable: node detach hook failed.");
-        return false;
-    }
-
-    Logging::Info("World mesh bounds registry hooks attached.");
+    Logging::Info("World node lifecycle hooks attached.");
     return true;
 }
 
 void DetachWorldNodeHooks()
 {
-    const auto* sdk = Logging::g_sdk;
-    const auto handle = Logging::g_pluginHandle;
-    if (sdk && sdk->hooking && handle)
-    {
-        if (g_worldNodeInstanceDetachOriginal && g_worldNodeInstanceDetachAddress)
-        {
-            sdk->hooking->Detach(handle, g_worldNodeInstanceDetachAddress);
-        }
-        if (g_worldNodeInstanceAttachOriginal && g_worldNodeInstanceAttachAddress)
-        {
-            sdk->hooking->Detach(handle, g_worldNodeInstanceAttachAddress);
-        }
-    }
-
-    g_worldNodeInstanceAttachOriginal = nullptr;
-    g_worldNodeInstanceDetachOriginal = nullptr;
-    g_worldNodeInstanceAttachAddress = nullptr;
-    g_worldNodeInstanceDetachAddress = nullptr;
+    RemoveCallbacks();
     std::unique_lock lock(g_worldMeshNodesLock);
     g_worldMeshNodes.clear();
     g_worldEntityNodes.clear();
@@ -857,10 +832,10 @@ bool SetVisible(const NodeHandle& aNode, bool aVisible)
             return false;
         }
 
-        using SetRenderProxyVisibility = void (*)(RenderProxy*, bool);
-        static RED4ext::UniversalRelocFunc<SetRenderProxyVisibility> setVisibility(
-            Addresses::RenderProxySetVisibility);
-        setVisibility(renderProxy->GetPtr(), aVisible);
+        using MeshVisibilityChanged = void (*)(RED4ext::worldINodeInstance*, bool);
+        static RED4ext::UniversalRelocFunc<MeshVisibilityChanged> setVisibility(
+            Addresses::MeshVisibilityChanged);
+        setVisibility(locked.GetPtr(), aVisible);
         Logging::Diagnostic("World mesh render-proxy visibility set: instance=%p visible=%u.",
                       locked.GetPtr(), aVisible ? 1u : 0u);
         return true;
@@ -1169,7 +1144,7 @@ EntityHandle FindEntity(RED4ext::Vector4 aOrigin, RED4ext::Vector4 aDirection,
 
     static std::atomic<uint64_t> nextEntityLog{};
     if (DiagnosticDue(nextEntityLog, 5000))
-        Logging::Diagnostic("2.5 entity query: tracked=%llu cacheFailed=%llu hidden=%u handleMissing=%u tested=%u intersected=%u excluded=%u found=%u distance=%.3f aimError=%.6f.",
+        Logging::Diagnostic("2.51 entity query: tracked=%llu cacheFailed=%llu hidden=%u handleMissing=%u tested=%u intersected=%u excluded=%u found=%u distance=%.3f aimError=%.6f.",
             static_cast<unsigned long long>(tracked),
             static_cast<unsigned long long>(g_entityCacheFailures.load()), hidden, missingHandle, tested, intersected,
             aExcluded.Size(), nearest ? 1u : 0u, nearest ? nearestDistance : -1.0f,
@@ -1268,16 +1243,16 @@ PathReference FindPath(RED4ext::Vector4 aOrigin, RED4ext::Vector4 aDirection,
         static std::atomic<uint64_t> nextProbeLog{};
         if (DiagnosticDue(nextProbeLog, 5000))
         {
-            Logging::Diagnostic("2.5 mesh query: nodes(single=%u instanced=%u destructible=%u foliage=%u) cacheFailed(single=%llu instanced=%llu destructible=%llu foliage=%llu) hits=%llu.",
+            Logging::Diagnostic("2.51 mesh query: nodes(single=%u instanced=%u destructible=%u foliage=%u) cacheFailed(single=%llu instanced=%llu destructible=%llu foliage=%llu) hits=%llu.",
                 probeStats.singleNodes, probeStats.instancedNodes, probeStats.instancedDestructibleNodes, probeStats.foliageNodes,
                 g_meshCacheFailures[1].load(), g_meshCacheFailures[3].load(),
                 g_meshCacheFailures[2].load(), g_meshCacheFailures[4].load(),
                 static_cast<unsigned long long>(g_worldMeshRayCache.hits.size()));
-            Logging::Diagnostic("2.5 foliage probe: nodes=%u hidden=%u rootFailed=%u boundsMissing=%u populationUnavailable=%u rayMiss=%u selected=%u testedInstances=%llu.",
+            Logging::Diagnostic("2.51 foliage probe: nodes=%u hidden=%u rootFailed=%u boundsMissing=%u populationUnavailable=%u rayMiss=%u selected=%u testedInstances=%llu.",
                 probeStats.foliageNodes, probeStats.foliageNotVisible, probeStats.foliageRootReadFailed,
                 probeStats.foliageBoundsUnavailable, probeStats.foliagePopulationUnavailable,
                 probeStats.foliageNoIntersection, probeStats.foliageSelected, probeStats.foliageInstanceTests);
-            Logging::Diagnostic("2.5 destructible probe: nodes=%u hidden=%u boundsMissing=%u transformsUnavailable=%u selected=%u testedInstances=%llu.",
+            Logging::Diagnostic("2.51 destructible probe: nodes=%u hidden=%u boundsMissing=%u transformsUnavailable=%u selected=%u testedInstances=%llu.",
                 probeStats.instancedDestructibleNodes, probeStats.destructibleHidden,
                 probeStats.destructibleBoundsUnavailable, probeStats.destructibleTransformsUnavailable,
                 probeStats.destructibleSelected, probeStats.instancedDestructibleInstanceTests);

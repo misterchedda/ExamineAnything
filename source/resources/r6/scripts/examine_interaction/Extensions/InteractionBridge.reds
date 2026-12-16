@@ -182,7 +182,7 @@ public final func SetData(data: script_ref<InteractionChoiceData>, opt skillChec
   if (Equals(Deref(data).localizedName, "Gameplay-Devices-Interactions-Inspect")
       || Equals(Deref(data).localizedName, "Examine"))
     && NotEquals(Deref(data).rawInputKey, EInputKey.IK_None) {
-    let keyData: inkInputKeyData = new inkInputKeyData();
+    let keyData: inkInputKeyData;
     inkInputKeyData.SetInputKey(keyData, Deref(data).rawInputKey);
     this.m_inputDisplayController.SetInputAction(n"");
     this.m_inputDisplayController.SetInputKey(keyData);

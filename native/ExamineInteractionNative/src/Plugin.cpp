@@ -81,7 +81,7 @@ RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo* aInfo)
     aInfo->version = RED4EXT_V1_SEMVER(EXAMINE_INTERACTION_VERSION_MAJOR,
                                       EXAMINE_INTERACTION_VERSION_MINOR,
                                       EXAMINE_INTERACTION_VERSION_PATCH);
-    aInfo->runtime = RED4EXT_V1_RUNTIME_VERSION_LATEST;
+    aInfo->runtime = RED4EXT_V1_RUNTIME_VERSION_2_51;
     aInfo->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }
 

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
+### Changed
+
+- Updated the native plugin for Cyberpunk 2077 2.51 and RED4ext 1.32.0
+
 ## [0.5.0] - 2026-10-26
 
 ### Added
