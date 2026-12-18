@@ -35,7 +35,7 @@ else()
     FetchContent_Declare(
         RED4extSDK
         GIT_REPOSITORY https://github.com/wopss/RED4ext.SDK.git
-        GIT_TAG 70ce1fe45454cf10d7af229b290112802540bee8
+        GIT_TAG a8387fdd343564c0d5bf6fe6e0b9d9dc666ba551
         GIT_SHALLOW FALSE
         SOURCE_SUBDIR cmake/fetch-only
     )
